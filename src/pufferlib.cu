@@ -58,13 +58,14 @@ struct RolloutBuf {
     PrecisionTensor ratio;
     PrecisionTensor importance;
     PrecisionTensor action_mask;   // (horizon, agents, mask_size); .data=nullptr when env opts out
+    PrecisionTensor action_bias;   // (horizon, agents, bias_size); .data=nullptr when env opts out
     FloatTensor gamma_values;      // (horizon, agents); optional dynamic NMMO gamma
 };
 
 // Buffers are initialized as raw structs with only shape information. alloc_register
 // stores the shape and data pointer. Memory is only allocated after all buffers are registered.
 void register_rollout_buffers(RolloutBuf& bufs, Allocator* alloc, int T, int B, int input_size,
-        int num_atns, int mask_size, bool dynamic_gamma) {
+        int num_atns, int mask_size, int bias_size, bool dynamic_gamma) {
     bufs = (RolloutBuf){
         .observations = {.shape = {T, B, input_size}},
         .actions      = {.shape = {T, B, num_atns}},
@@ -75,6 +76,7 @@ void register_rollout_buffers(RolloutBuf& bufs, Allocator* alloc, int T, int B, 
         .ratio        = {.shape = {T, B}},
         .importance   = {.shape = {T, B}},
         .action_mask  = {},
+        .action_bias  = {},
         .gamma_values = {},
     };
     alloc_register(alloc, &bufs.observations);
@@ -88,6 +90,10 @@ void register_rollout_buffers(RolloutBuf& bufs, Allocator* alloc, int T, int B, 
     if (mask_size > 0) {
         bufs.action_mask = {.shape = {T, B, mask_size}};
         alloc_register(alloc, &bufs.action_mask);
+    }
+    if (bias_size > 0) {
+        bufs.action_bias = {.shape = {T, B, bias_size}};
+        alloc_register(alloc, &bufs.action_bias);
     }
     if (dynamic_gamma) {
         bufs.gamma_values = {.shape = {T, B}};
@@ -110,10 +116,11 @@ struct TrainGraph {
     PrecisionTensor mb_newvalue;
     PrecisionTensor mb_prio;        // (B,)
     PrecisionTensor mb_action_mask; // (B, T, mask_size); .data=nullptr when disabled
+    PrecisionTensor mb_action_bias; // (B, T, bias_size); .data=nullptr when disabled
 };
 
 void register_train_buffers(TrainGraph& bufs, Allocator* alloc, int B, int T, int input_size,
-        int hidden_size, int num_atns, int num_layers, int mask_size) {
+        int hidden_size, int num_atns, int num_layers, int mask_size, int bias_size) {
     bufs = (TrainGraph){
         .mb_state =         {.shape = {num_layers, B, hidden_size}},
         .mb_obs =           {.shape = {B, T, input_size}},
@@ -126,6 +133,7 @@ void register_train_buffers(TrainGraph& bufs, Allocator* alloc, int B, int T, in
         .mb_newvalue =      {.shape = {B, T}},
         .mb_prio =          {.shape = {B}},
         .mb_action_mask =   {},
+        .mb_action_bias =   {},
     };
     alloc_register(alloc, &bufs.mb_obs);
     alloc_register(alloc, &bufs.mb_state);
@@ -140,6 +148,10 @@ void register_train_buffers(TrainGraph& bufs, Allocator* alloc, int B, int T, in
     if (mask_size > 0) {
         bufs.mb_action_mask = {.shape = {B, T, mask_size}};
         alloc_register(alloc, &bufs.mb_action_mask);
+    }
+    if (bias_size > 0) {
+        bufs.mb_action_bias = {.shape = {B, T, bias_size}};
+        alloc_register(alloc, &bufs.mb_action_bias);
     }
 }
 
@@ -166,6 +178,7 @@ struct PPOKernelArgs {
     const float* adv_mean;
     const float* adv_var;
     const int* act_sizes;
+    const precision_t* action_bias;
     const precision_t* action_mask; // (N, T, A_total) or nullptr
     int mask_stride_n, mask_stride_t;
     const signed char* head_consume; // (nverbs, num_atns) or nullptr
@@ -248,6 +261,7 @@ struct EnvBuf {
     FloatTensor rewards;   // (total_agents,)
     FloatTensor terminals; // (total_agents,)
     ByteTensor action_mask; // (total_agents, mask_size); .data=nullptr when env opts out
+    FloatTensor action_bias; // (total_agents, bias_size); .data=nullptr when env opts out
 };
 
 StaticVec* create_environments(int num_buffers, int total_agents,
@@ -263,8 +277,13 @@ StaticVec* create_environments(int num_buffers, int total_agents,
     if (vec->action_mask_size > 0) {
         env.action_mask = { .data = vec->gpu_action_mask,
                             .shape = {total_agents, vec->action_mask_size} };
+    }
+    else { env.action_mask = { .data = nullptr, .shape = {0} }; }
+    if (vec->action_bias_size > 0) {
+        env.action_bias = { .data = vec->gpu_action_bias,
+                            .shape = {total_agents, vec->action_bias_size} };
     } else {
-        env.action_mask = { .data = nullptr, .shape = {0} };
+        env.action_bias = { .data = nullptr, .shape = {0} };
     }
     return vec;
 }
@@ -471,8 +490,9 @@ __device__ __forceinline__ float safe_continuous_logstd(const precision_t* logst
 
 __device__ __forceinline__ float masked_logit(const precision_t* logits,
         int logits_base, int logits_offset, int offset,
-        const precision_t* mask, int mask_base) {
+        const precision_t* mask, int mask_base, const precision_t* bias, int bias_base) {
     float l = safe_logit(logits, logits_base, logits_offset, offset);
+    if (bias) l += to_float(bias[bias_base + logits_offset + offset]);
     if (mask != nullptr) {
         float m = to_float(mask[mask_base + logits_offset + offset]);
         if (m == 0.0f) l = -1e4f;
@@ -514,6 +534,7 @@ __global__ void sample_logits(
         precision_t* __restrict__ value_out,  // (B,)
         curandStatePhilox4_32_10_t* __restrict__ rng_states,
         const precision_t* __restrict__ action_mask, // (B, A_total) or nullptr
+        const precision_t* action_bias, int bias_stride,
         int mask_stride,                      // 0 when action_mask is nullptr
         const signed char* __restrict__ head_consume, // (nverbs, num_atns) or nullptr
         int hc_stride) {
@@ -567,6 +588,7 @@ __global__ void sample_logits(
         // Discrete action sampling (original multinomial logic)
         int logits_offset = 0;  // offset within row for current action head
         int mask_base = (action_mask != nullptr) ? idx * mask_stride : 0;
+        int bias_base = idx * bias_stride;
 
         for (int h = 0; h < num_atns; ++h) {
             int A = act_sizes[h];  // size of this action head
@@ -575,7 +597,7 @@ __global__ void sample_logits(
             float max_val = -INFINITY;
             float sum_exp = 0.0f;
             for (int a = 0; a < A; ++a) {
-                float l = masked_logit(logits, logits_base, logits_offset, a, action_mask, mask_base);
+                float l = masked_logit(logits, logits_base, logits_offset, a, action_mask, mask_base, action_bias, bias_base);
                 if (l > max_val) {
                     sum_exp *= expf(max_val - l);
                     max_val = l;
@@ -592,7 +614,7 @@ __global__ void sample_logits(
             int sampled_action = -1;  // sentinel: no action chosen yet
 
             for (int a = 0; a < A; ++a) {
-                float l = masked_logit(logits, logits_base, logits_offset, a, action_mask, mask_base);
+                float l = masked_logit(logits, logits_base, logits_offset, a, action_mask, mask_base, action_bias, bias_base);
                 float prob = expf(l - logsumexp);
                 cumsum += prob;
                 if (rand_val < cumsum) {
@@ -615,7 +637,7 @@ __global__ void sample_logits(
             }
 
             // Step 5: Gather log probability of sampled action
-            float sampled_logit = masked_logit(logits, logits_base, logits_offset, sampled_action, action_mask, mask_base);
+            float sampled_logit = masked_logit(logits, logits_base, logits_offset, sampled_action, action_mask, mask_base, action_bias, bias_base);
             float log_prob = sampled_logit - logsumexp;
 
             // Write action for this head
@@ -701,6 +723,18 @@ extern "C" void net_callback_wrapper(void* ctx, int buf, int t) {
             env.action_mask.data + (long)start * mask_size,
             mask_n);
     }
+    PrecisionTensor bias_slice = {};
+    int bias_stride = 0;
+    if (rollouts.action_bias.data != nullptr) {
+        int bias_size = rollouts.action_bias.shape[2];
+        bias_stride = bias_size;
+        bias_slice = puf_slice(rollouts.action_bias, t, start, block_size);
+        int bias_n = block_size * bias_size;
+        cast<<<grid_size(bias_n), BLOCK_SIZE, 0, stream>>>(
+            bias_slice.data,
+            env.action_bias.data + (long)start * bias_size,
+            bias_n);
+    }
 
     // Per-bank policy forward + sampling. Each bank owns a contiguous sub-range
     // [bank_layout[b], bank_layout[b+1]) within every buffer's chunk; layout is
@@ -742,6 +776,12 @@ extern "C" void net_callback_wrapper(void* ctx, int buf, int t) {
             mask_b = puf_slice(rollouts.action_mask, t, sub_start, bank_size);
             mask_stride_b = mask_stride;
         }
+        PrecisionTensor bias_b  = {};
+        int bias_stride_b = 0;
+        if (rollouts.action_bias.data != nullptr) {
+            bias_b = puf_slice(rollouts.action_bias, t, sub_start, bank_size);
+            bias_stride_b = bias_stride;
+        }
 
         PrecisionTensor dec_puf = policy_forward(p_bank, *w_bank, *a_bank, obs_b, *s_bank, stream);
 
@@ -758,7 +798,7 @@ extern "C" void net_callback_wrapper(void* ctx, int buf, int t) {
             dec_puf, p_logstd, pufferl->act_sizes_puf,
             act_b.data, lp_b.data, val_b.data,
             pufferl->rng_states[buf] + bank_off,
-            mask_b.data, mask_stride_b, hc_dev_s, hc_stride_s);
+            mask_b.data, bias_b.data, bias_stride_b, mask_stride_b, hc_dev_s, hc_stride_s);
 
         cast<<<grid_size(numel(act_b.shape)), BLOCK_SIZE, 0, stream>>>(
                 env.actions.data + (long)sub_start * act_cols,
@@ -793,8 +833,9 @@ extern "C" void net_callback_wrapper(void* ctx, int buf, int t) {
 __device__ __forceinline__ float load_logit_masked(
         const precision_t* __restrict__ logits, int logits_base,
         int logits_stride_a, int logits_offset, int a,
-        const precision_t* __restrict__ mask, int mask_base) {
+        const precision_t* __restrict__ mask, int mask_base, const precision_t* bias, int bias_base) {
     float l = to_float(logits[logits_base + (logits_offset + a) * logits_stride_a]);
+    if (bias) l += to_float(bias[bias_base + logits_offset + a]);
     if (mask != nullptr) {
         float m = to_float(mask[mask_base + logits_offset + a]);
         if (m == 0.0f) {
@@ -808,14 +849,14 @@ __device__ __forceinline__ float load_logit_masked(
 __device__ __forceinline__ void ppo_discrete_head(
         const precision_t* __restrict__ logits, int logits_base,
         int logits_stride_a, int logits_offset, int A, int act,
-        const precision_t* __restrict__ mask, int mask_base,
+        const precision_t* __restrict__ mask, int mask_base, const precision_t* bias, int bias_base,
         float* out_logsumexp, float* out_entropy, float* out_logp) {
     float max_logit = -INFINITY;
     float sum = 0.0f;
     float act_logit = 0.0f;
 
     for (int a = 0; a < A; ++a) {
-        float l = load_logit_masked(logits, logits_base, logits_stride_a, logits_offset, a, mask, mask_base);
+        float l = load_logit_masked(logits, logits_base, logits_stride_a, logits_offset, a, mask, mask_base, bias, bias_base);
         if (a == act) {
             act_logit = l;
         }
@@ -829,7 +870,7 @@ __device__ __forceinline__ void ppo_discrete_head(
 
     float ent = 0.0f;
     for (int a = 0; a < A; ++a) {
-        float l = load_logit_masked(logits, logits_base, logits_stride_a, logits_offset, a, mask, mask_base);
+        float l = load_logit_masked(logits, logits_base, logits_stride_a, logits_offset, a, mask, mask_base, bias, bias_base);
         float logp = l - logsumexp;
         float p = __expf(logp);
         ent -= p * logp;
@@ -945,7 +986,7 @@ __global__ void ppo_loss_compute(
             head_used[h] = used;
             float lse, ent, lp;
             ppo_discrete_head(a.logits, logits_base, a.logits_stride_a, logits_offset, A, act,
-                              a.action_mask, mask_base, &lse, &ent, &lp);
+                              a.action_mask, mask_base, a.action_bias, nt * a.A_total, &lse, &ent, &lp);
             head_logsumexp[h] = lse;
             head_entropy[h] = ent;
             if (used) { total_log_prob += lp; total_entropy += ent; }
@@ -997,7 +1038,7 @@ __global__ void ppo_loss_compute(
 
             for (int j = 0; j < A; ++j) {
                 float l = load_logit_masked(a.logits, logits_base, a.logits_stride_a,
-                                            logits_offset, j, a.action_mask, mask_base);
+                                            logits_offset, j, a.action_mask, mask_base, a.action_bias, nt * a.A_total);
                 float logp = l - logsumexp;
                 float p = __expf(logp);
                 float d_logit = (j == act) ? d_new_logp : 0.0f;
@@ -1181,6 +1222,7 @@ PPOKernelArgs args = {
         .adv_mean = adv_mean_ptr,
         .adv_var = adv_var_ptr,
         .act_sizes = act_sizes.data,
+        .action_bias = graph.mb_action_bias.data,
         .action_mask = has_mask ? graph.mb_action_mask.data : nullptr,
         .mask_stride_n = has_mask ? T * A_total : 0,
         .mask_stride_t = has_mask ? A_total : 0,
@@ -1607,6 +1649,14 @@ __global__ void select_copy(RolloutBuf rollouts, TrainGraph graph,
                        (char*)graph.mb_action_mask.data, src_row, mb, mask_row_bytes);
         }
         break;
+    case 6:
+        if (graph.mb_action_bias.data != nullptr) {
+            int mask_row_bytes = (numel(rollouts.action_bias.shape)
+                / rollouts.action_bias.shape[0]) * sizeof(precision_t);
+            copy_bytes((const char*)rollouts.action_bias.data,
+                       (char*)graph.mb_action_bias.data, src_row, mb, mask_row_bytes);
+        }
+        break;
     }
 }
 
@@ -1651,6 +1701,11 @@ void train_impl(PuffeRL& pufferl) {
         int mask_size = src.action_mask.shape[2];
         transpose_102<<<grid_size(T*B*mask_size), BLOCK_SIZE, 0, train_stream>>>(
             rollouts.action_mask.data, src.action_mask.data, T, B, mask_size);
+    }
+    if (src.action_bias.data != nullptr) {
+        int bias_size = src.action_bias.shape[2];
+        transpose_102<<<grid_size(T*B*bias_size), BLOCK_SIZE, 0, train_stream>>>(
+            rollouts.action_bias.data, src.action_bias.data, T, B, bias_size);
     }
 
     // We hard-clamp rewards to -1, 1. Our envs are mostly designed to respect this range
@@ -1734,7 +1789,7 @@ void train_impl(PuffeRL& pufferl) {
             RolloutBuf sel_src = rollouts;
             sel_src.values = rollouts.values;
             int mb_segs = pufferl.prio_bufs.idx.shape[0];
-            int channels = (graph.mb_action_mask.data != nullptr) ? 6 : 5;
+            int channels = graph.mb_action_bias.data ? 7 : (graph.mb_action_mask.data ? 6 : 5);
             select_copy<<<dim3(mb_segs, channels), SELECT_COPY_THREADS, 0, train_stream>>>(
                 sel_src, graph, pufferl.prio_bufs.idx.data,
                 advantages_puf.data, pufferl.prio_bufs.mb_prio.data);
@@ -2161,13 +2216,13 @@ std::unique_ptr<PuffeRL> create_pufferl_impl(HypersT& hypers,
     }
     int mask_size = pufferl->vec->action_mask_size;
     register_rollout_buffers(pufferl->rollouts,
-        acts, horizon, total_agents, input_size, num_action_heads, mask_size,
+        acts, horizon, total_agents, input_size, num_action_heads, mask_size, pufferl->vec->action_bias_size,
         static_vec_supports_dynamic_gamma() != 0);
     register_train_buffers(pufferl->train_buf,
         acts, minibatch_segments, horizon, input_size,
-        hidden_size, num_action_heads, num_layers, mask_size);
+        hidden_size, num_action_heads, num_layers, mask_size, pufferl->vec->action_bias_size);
     register_rollout_buffers(pufferl->train_rollouts,
-        acts, total_agents, horizon, input_size, num_action_heads, mask_size,
+        acts, total_agents, horizon, input_size, num_action_heads, mask_size, pufferl->vec->action_bias_size,
         false);
     register_ppo_buffers(pufferl->ppo_bufs_puf,
         acts, minibatch_segments, hypers.horizon, decoder_output_size, is_continuous);

@@ -6,6 +6,12 @@
 #define OBS_TENSOR_T ByteTensor
 #define MY_LOG_LLM_TOKENS
 
+#define MY_ACTION_BIAS 26
+static int my_action_guidance_enabled(void) {
+    const char* a = getenv("NMMO3_USE_STRATEGY");
+    const char* b = getenv("NMMO3_USE_QWEN3");
+    return ((a && (!strcmp(a,"1") || !strcmp(a,"true"))) || (b && (!strcmp(b,"1") || !strcmp(b,"true")))) && nmmo3_guidance_beta() > 0;
+}
 #define Env MMO
 #include "vecenv.h"
 
@@ -52,7 +58,8 @@ void my_init(Env* env, Dict* kwargs) {
     env->hal_reward_enabled = env->strategy_enabled;
     nmmo3_strategy_init(env);
     if (env->strategy_enabled) {
-        env->hal_strength = 0.2f;
+        env->hal_strength = nmmo3_read_strength("NMMO3_HAL_STRENGTH", 0.2f, 1.0f);
+        env->action_beta = nmmo3_guidance_beta();
         env->hal_shaping_cap = 2.0f;
         env->hal_preferences[0] = 1.0f;
     }
@@ -88,6 +95,11 @@ void my_log(Log* log, Dict* out) {
     dict_set(out, "strategy_decisions", log->strategy_decisions);
     dict_set(out, "strategy_failures", log->strategy_failures);
     dict_set(out, "strategy_updates", log->strategy_updates);
+    if (log->guidance_decisions > 0) {
+        dict_set(out, "guidance_active_fraction", log->guidance_nonzero/log->guidance_decisions);
+        dict_set(out, "guidance_selected_fraction", log->guidance_selected/log->guidance_decisions);
+        dict_set(out, "guidance_mean_abs_bias", log->guidance_bias_sum/log->guidance_decisions);
+    }
     dict_set(out, "llm_input_tokens", log->llm_input_tokens);
     dict_set(out, "llm_output_tokens", log->llm_output_tokens);
     dict_set(out, "llm_cumulative_input_tokens", log->llm_cumulative_input_tokens);

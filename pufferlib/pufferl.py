@@ -772,6 +772,9 @@ def main():
         ('ollama_strategy', 'gemini_strategy', 'gpt_strategy', 'openrouter_strategy'))
     strategy_count = sum(bool(args.get(k)) for k in
         ('ollama_strategy', 'gemini_strategy', 'gpt_strategy', 'openrouter_strategy'))
+    if env_name == "nmmo3" and not strategy_count:
+        os.environ.pop("NMMO3_USE_STRATEGY", None)
+        os.environ.pop("NMMO3_USE_QWEN3", None)
     if strategy_count > 1:
         raise ValueError('Can only specify one strategy backend at a time')
     if strategy_count and env_name == 'nmmo3':

@@ -144,6 +144,11 @@ class PuffeRL:
             self.vec_terminals = _cpu_tensor(vec.terminals_ptr,
                 (total_agents,), torch.float32)
 
+        self.vec_action_bias = None
+        self.action_bias = None
+        if vec.action_bias_size:
+            self.vec_action_bias = _cpu_tensor(vec.action_bias_ptr, (total_agents, vec.action_bias_size), torch.float32)
+            self.action_bias = torch.zeros(config["horizon"], total_agents, vec.action_bias_size, device=device)
         vec.reset()
         horizon = config['horizon']
         num_atns = vec.num_atns
@@ -223,6 +228,9 @@ class PuffeRL:
             prof.mark(1)
             with torch.no_grad():
                 logits, value, state = self.policy.forward_eval(o_device, self.state)
+                if self.action_bias is not None:
+                    self.action_bias[t].copy_(self.vec_action_bias)
+                    logits = logits + self.action_bias[t].to(logits.dtype)
                 action, logprob, _ = sample_logits(logits)
             prof.mark(2)
 
@@ -314,6 +322,9 @@ class PuffeRL:
 
             prof.mark(1)
             logits, newvalue = self.policy(mb_obs)
+            if self.action_bias is not None:
+                bias = self.action_bias.transpose(0, 1)[idx].reshape_as(logits)
+                logits = logits + bias.to(logits.dtype)
             actions, newlogprob, entropy = sample_logits(logits, action=mb_actions)
             prof.mark(2)
             prof.elapsed(P.TRAIN_FORWARD, 1, 2)
@@ -409,6 +420,7 @@ class PuffeRL:
         self._vec.render(env_id)
 
     def close(self):
+        self.vec_action_bias = None
         self.vec_obs = None
         self.vec_rewards = None
         self.vec_terminals = None

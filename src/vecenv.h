@@ -83,16 +83,19 @@ typedef struct StaticVec {
     float* rewards;
     float* terminals;
     unsigned char* action_mask;  // NULL unless env defines MY_ACTION_MASK
+    float* action_bias;  // NULL unless env defines MY_ACTION_BIAS
     void* gpu_observations;
     float* gpu_actions;
     float* gpu_rewards;
     float* gpu_terminals;
     unsigned char* gpu_action_mask;  // NULL unless env defines MY_ACTION_MASK
+    float* gpu_action_bias;  // NULL unless env defines MY_ACTION_BIAS
     cudaStream_t* streams;
     StaticThreading* threading;
     int obs_size;
     int num_atns;
     int action_mask_size;        // 0 unless env defines MY_ACTION_MASK
+    int action_bias_size;        // 0 unless env defines MY_ACTION_BIAS
     int gpu;
     float* gamma_history;        // Optional per-tick NMMO gamma values (horizon, agents)
     int gamma_horizon;
@@ -323,6 +326,13 @@ static void* static_omp_threadmanager(void* arg) {
                 agents_per_buffer * MY_ACTION_MASK * sizeof(unsigned char),
                 cudaMemcpyHostToDevice, stream);
 #endif
+#ifdef MY_ACTION_BIAS
+            if (vec->action_bias_size) { cudaMemcpyAsync(
+                vec->gpu_action_bias + agent_start * MY_ACTION_BIAS,
+                vec->action_bias     + agent_start * MY_ACTION_BIAS,
+                agents_per_buffer * MY_ACTION_BIAS * sizeof(float),
+                cudaMemcpyHostToDevice, stream); }
+#endif
         }
         cudaStreamSynchronize(stream);
         atomic_store(&buffer_states[buf], OMP_WAITING);
@@ -463,6 +473,20 @@ StaticVec* create_static_vec(int total_agents, int num_buffers, int gpu, Dict* v
         vec->gpu_action_mask = vec->action_mask;
     }
 #endif
+#ifdef MY_ACTION_BIAS
+    if (my_action_guidance_enabled()) {
+    vec->action_bias_size = MY_ACTION_BIAS;
+    size_t bias_bytes = (size_t)total_agents * MY_ACTION_BIAS * sizeof(float);
+    if (gpu) {
+        cudaHostAlloc((void**)&vec->action_bias, bias_bytes, cudaHostAllocPortable);
+        cudaMalloc((void**)&vec->gpu_action_bias, bias_bytes);
+        cudaMemset(vec->gpu_action_bias, 0, bias_bytes);
+    } else {
+        vec->action_bias = (float*)calloc(total_agents * MY_ACTION_BIAS, sizeof(float));
+        vec->gpu_action_bias = vec->action_bias;
+    }
+    }
+#endif
     // No #else: action_mask, gpu_action_mask, action_mask_size are already 0/NULL
     // from calloc(1, sizeof(StaticVec)) above.
 
@@ -486,6 +510,9 @@ StaticVec* create_static_vec(int total_agents, int num_buffers, int gpu, Dict* v
             env->terminals = vec->terminals + slot;
 #ifdef MY_ACTION_MASK
             env->action_mask = vec->action_mask + slot * MY_ACTION_MASK;
+#endif
+#ifdef MY_ACTION_BIAS
+            if (vec->action_bias_size) { env->action_bias = vec->action_bias + slot * MY_ACTION_BIAS; }
 #endif
 #ifdef MY_USES_PERM
             // Populate per-slot pointer arrays. agent_perm is NULL here (identity),
@@ -582,6 +609,11 @@ void static_vec_reset(StaticVec* vec) {
             (size_t)vec->total_agents * MY_ACTION_MASK * sizeof(unsigned char),
             cudaMemcpyHostToDevice);
 #endif
+#ifdef MY_ACTION_BIAS
+        if (vec->action_bias_size) { cudaMemcpy(vec->gpu_action_bias, vec->action_bias,
+            (size_t)vec->total_agents * MY_ACTION_BIAS * sizeof(float),
+            cudaMemcpyHostToDevice); }
+#endif
         cudaDeviceSynchronize();
     } else {
         memset(vec->rewards, 0, vec->total_agents * sizeof(float));
@@ -663,6 +695,10 @@ void static_vec_close(StaticVec* vec) {
         cudaFree(vec->gpu_action_mask);
         cudaFreeHost(vec->action_mask);
 #endif
+#ifdef MY_ACTION_BIAS
+        if (vec->action_bias_size) { cudaFree(vec->gpu_action_bias);
+        cudaFreeHost(vec->action_bias); }
+#endif
     } else {
         free(vec->observations);
         free(vec->actions);
@@ -670,6 +706,9 @@ void static_vec_close(StaticVec* vec) {
         free(vec->terminals);
 #ifdef MY_ACTION_MASK
         free(vec->action_mask);
+#endif
+#ifdef MY_ACTION_BIAS
+        if (vec->action_bias_size) { free(vec->action_bias); }
 #endif
     }
 
@@ -1063,6 +1102,7 @@ void gpu_vec_step(StaticVec* vec) {
         (size_t)vec->total_agents * NUM_ATNS * sizeof(float),
         cudaMemcpyDeviceToHost);
     _static_vec_env_step(vec);
+    if (vec->action_bias_size) cudaMemcpy(vec->gpu_action_bias, vec->action_bias, (size_t)vec->total_agents * vec->action_bias_size * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(vec->gpu_observations, vec->observations,
         (size_t)vec->total_agents * OBS_SIZE * obs_element_size(),
         cudaMemcpyHostToDevice);

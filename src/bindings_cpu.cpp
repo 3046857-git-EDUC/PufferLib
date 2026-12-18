@@ -226,6 +226,8 @@ PYBIND11_MODULE(_C, m) {
         .def_readonly("obs_dtype", &VecEnv::obs_dtype)
         .def_readonly("obs_elem_size", &VecEnv::obs_elem_size)
         .def_property_readonly("gpu", [](VecEnv&) { return 0; })
+        .def_property_readonly("action_bias_size", [](VecEnv& ve) { return ve.vec->action_bias_size; })
+        .def_property_readonly("action_bias_ptr", [](VecEnv& ve) { return (long long)ve.vec->action_bias; })
         .def_property_readonly("uses_dynamic_gamma", [](VecEnv&) {
             return static_vec_supports_dynamic_gamma() != 0;
         })

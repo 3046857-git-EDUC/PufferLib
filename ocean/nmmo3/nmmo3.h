@@ -267,6 +267,10 @@ struct Log {
     float strategy_decisions;
     float strategy_failures;
     float strategy_updates;
+    float guidance_decisions;
+    float guidance_nonzero;
+    float guidance_selected;
+    float guidance_bias_sum;
     float llm_input_tokens;
     float llm_output_tokens;
     float llm_cumulative_input_tokens;
@@ -770,6 +774,9 @@ struct MMO {
     float reward_market;
     float reward_death;
     // HAL-only fields. Disabled by default: preserve baseline reward behavior.
+    float* action_bias;
+    float action_beta;
+    int action_strategy_valid;
     int hal_reward_enabled;
     float hal_strength;
     float hal_pioneer_bonus;
@@ -1721,6 +1728,8 @@ void enemy_ai(MMO* env, int pid) {
     wander(env, pid);
 }
 
+#include "action_guidance.h"
+
 void c_reset(MMO* env) {
     env->tick = 0;
 
@@ -1923,9 +1932,19 @@ void c_reset(MMO* env) {
     }
 
     compute_all_obs(env);
+    nmmo3_compute_action_bias(env);
 }
 
 void c_step(MMO* env) {
+    if (env->action_bias) for (int pid=0; pid<env->num_agents; pid++) {
+        float* b=env->action_bias+26*pid;
+        int a=(int)env->actions[pid];
+        float sum=0; for(int j=0;j<26;j++) sum+=fabsf(b[j]);
+        env->log.guidance_decisions += 1;
+        env->log.guidance_nonzero += sum>0;
+        env->log.guidance_selected += a>=0 && a<26 && b[a]>0;
+        env->log.guidance_bias_sum += sum/26;
+    }
     env->tick += 1;
     int tick = env->tick;
     if (env->strategy_enabled) {
@@ -2230,6 +2249,7 @@ void c_step(MMO* env) {
         env->log.prof_lvl = prof_lvl / env->num_agents * env->log.n;
     }
     compute_all_obs(env);
+    nmmo3_compute_action_bias(env);
     for (int pid = 0; pid < env->num_agents; pid++) {
         Reward* reward = &env->reward_struct[pid];
         // Baseline sum is byte-for-byte equivalent to the original expression.

@@ -20,6 +20,7 @@ static atomic_flag strategy_lock = ATOMIC_FLAG_INIT;
 static MMO* strategy_active_env;
 static float strategy_preferences[9] = {1.0f};
 static int strategy_expire_tick;
+static int action_strategy_valid;
 
 static void lock_strategy(void) {
     while (atomic_flag_test_and_set_explicit(&strategy_lock, memory_order_acquire)) {}
@@ -37,7 +38,9 @@ void nmmo3_strategy_init(MMO* env) {
     memset(strategy_preferences, 0, sizeof(strategy_preferences));
     strategy_preferences[0] = 1.0f;
     strategy_expire_tick = 0;
+    action_strategy_valid = 0;
     memcpy(env->hal_preferences, strategy_preferences, sizeof(strategy_preferences));
+    env->action_strategy_valid = action_strategy_valid;
     unlock_strategy();
 }
 
@@ -187,11 +190,15 @@ static void apply_strategy_preferences(MMO* env) {
         memset(strategy_preferences, 0, sizeof(strategy_preferences));
         strategy_preferences[0] = 1.0f;
         strategy_expire_tick = 0;
+    action_strategy_valid = 0;
     }
     memcpy(env->hal_preferences, strategy_preferences, sizeof(strategy_preferences));
+    env->action_strategy_valid = action_strategy_valid;
 }
 
 static void record_strategy_failure(MMO* env, const char* message) {
+    action_strategy_valid = 0;
+    env->action_strategy_valid = 0;
     env->log.strategy_failures += 1.0f;
     fprintf(stderr, "NMMO3 strategy failed: %s\n", message);
 }
@@ -329,6 +336,7 @@ int nmmo3_strategy_step(MMO* env, int pid) {
                         horizon <= INT_MAX - env->tick) {
                     memcpy(strategy_preferences, preferences, sizeof(preferences));
                     strategy_expire_tick = env->tick + horizon;
+                    action_strategy_valid = 1;
                     apply_strategy_preferences(env);
                     env->log.strategy_updates += 1.0f;
                     fprintf(stderr, "NMMO3 strategy preferences updated for %d ticks\n",
