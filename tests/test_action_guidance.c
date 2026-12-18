@@ -52,6 +52,10 @@ int main(void){
  player.in_combat=0;player.equipment[3]=4;player.is_equipped[0]=1;player.inventory[2]=21;
  nmmo3_compute_action_bias(&e);assert(b[8]==.25f&&b[10]==0);
  player.ui_mode=MODE_BUY_ITEM;nmmo3_compute_action_bias(&e);assert(b[8]==0&&b[9]==0);
+ player.ui_mode=MODE_PLAY; memset(e.hal_preferences,0,sizeof(e.hal_preferences));
+ e.hal_preferences[1]=.8f; e.counts[7]=1; e.pids[5]=0;
+ nmmo3_compute_action_bias(&e);
+ assert(b[0]==0 && b[2]==0 && fabsf(b[1]-.4f)<1e-6 && fabsf(b[3]-.4f)<1e-6);
  e.action_beta=0;nmmo3_compute_action_bias(&e);for(int i=0;i<26;i++)assert(b[i]==0);
  return 0;
 }

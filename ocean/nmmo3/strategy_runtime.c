@@ -1,4 +1,4 @@
-#include "strategy_context.h"
+#include "population_context.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -19,95 +19,52 @@
 static atomic_flag strategy_lock = ATOMIC_FLAG_INIT;
 static MMO* strategy_active_env;
 static float strategy_preferences[9] = {1.0f};
-static int strategy_expire_tick;
+static unsigned long long strategy_generation;
+static int strategy_horizon;
 static int action_strategy_valid;
+static PopulationSlot* population_slots;
 
 static void lock_strategy(void) {
     while (atomic_flag_test_and_set_explicit(&strategy_lock, memory_order_acquire)) {}
 }
-
 static void unlock_strategy(void) {
     atomic_flag_clear_explicit(&strategy_lock, memory_order_release);
 }
 
+static void local_fallback(MMO* env) {
+    memset(env->hal_preferences, 0, sizeof(env->hal_preferences));
+    env->hal_preferences[0] = 1.0f; // existing reward-only fallback
+    env->action_strategy_valid = 0;
+    env->strategy_remaining = 0;
+}
 void nmmo3_strategy_init(MMO* env) {
-    lock_strategy();
     env->strategy_pid = -1;
     env->strategy_output_fd = -1;
     env->strategy_response_bytes = 0;
-    memset(strategy_preferences, 0, sizeof(strategy_preferences));
-    strategy_preferences[0] = 1.0f;
-    strategy_expire_tick = 0;
-    action_strategy_valid = 0;
-    memcpy(env->hal_preferences, strategy_preferences, sizeof(strategy_preferences));
-    env->action_strategy_valid = action_strategy_valid;
+    if (!env->strategy_enabled) return;
+    lock_strategy();
+    // Heap slot stays valid even when vecenv reallocates its MMO array.
+    PopulationSlot* slot = calloc(1, sizeof(*slot));
+    if (!slot) { fprintf(stderr, "Population context allocation failed\n"); abort(); }
+    slot->next = population_slots;
+    population_slots = slot;
+    env->population_slot = slot;
+    env->strategy_generation = strategy_generation;
+    local_fallback(env);
     unlock_strategy();
 }
-
-static int is_local(MMO* env, Entity* self, Entity* other) {
-    return abs(self->r - other->r) <= env->y_window &&
-        abs(self->c - other->c) <= env->x_window;
-}
-
-int build_strategy_context(MMO* env, int pid, StrategyContext* context) {
-    Entity* self;
-    Reward* reward;
-    int alive_agents = 0;
-    int nearby_enemies = 0;
-    int nearby_resources = 0;
-    float health_fraction = 0.0f;
-    float base_return;
-
-    if (env == NULL || context == NULL || pid < 0 || pid >= env->num_agents ||
-            env->players == NULL || env->items == NULL || env->reward_struct == NULL) {
-        return -1;
+void nmmo3_strategy_reset(MMO* env) {
+    lock_strategy();
+    if (env->population_slot) {
+        PopulationSlot* slot = env->population_slot;
+        memset(&slot->snapshot, 0, sizeof(slot->snapshot));
+        slot->fresh = 0;
     }
-
-    self = &env->players[pid];
-    reward = &env->reward_struct[pid];
-    for (int i = 0; i < env->num_agents; i++) {
-        Entity* player = &env->players[i];
-        if (player->hp > 0) alive_agents++;
-        if (player->hp_max > 0) {
-            health_fraction += (float)player->hp / player->hp_max;
-        }
-    }
-    if (env->num_agents > 0) health_fraction /= env->num_agents;
-
-    for (int i = 0; i < env->num_enemies; i++) {
-        if (is_local(env, self, &env->enemies[i])) nearby_enemies++;
-    }
-    for (int r = self->r - env->y_window; r <= self->r + env->y_window; r++) {
-        if (r < 0 || r >= env->height) continue;
-        for (int c = self->c - env->x_window; c <= self->c + env->x_window; c++) {
-            if (c >= 0 && c < env->width &&
-                    env->items[r * env->width + c] != I_NULL) {
-                nearby_resources++;
-            }
-        }
-    }
-
-    base_return = reward->death + reward->comb_lvl + reward->prof_lvl +
-        reward->item_atk_lvl + reward->item_def_lvl +
-        reward->market_buy + reward->market_sell;
-    memset(context, 0, sizeof(*context));
-    context->pid = pid;
-    int written = snprintf(context->text, sizeof(context->text),
-        "{\"tick\":%d,\"num_agents\":%d,\"alive_agents\":%d,"
-        "\"mean_health_fraction\":%.9g,\"nearby_enemy_count\":%d,"
-        "\"nearby_resource_count\":%d,\"recent_base_return\":%.9g,"
-        "\"current_objective\":\"survive\",\"recent_events\":{"
-        "\"death\":%.9g,\"pioneer\":%.9g,\"combat_level\":%.9g,"
-        "\"profession_level\":%.9g,\"attack_equipment\":%.9g,"
-        "\"defense_equipment\":%.9g,\"tool_equipment\":%.9g,"
-        "\"market_purchase\":%.9g,\"market_sale\":%.9g}}",
-        env->tick, env->num_agents, alive_agents, health_fraction,
-        nearby_enemies, nearby_resources, base_return,
-        reward->death, reward->pioneer, reward->comb_lvl, reward->prof_lvl,
-        reward->item_atk_lvl, reward->item_def_lvl, reward->item_tool_lvl,
-        reward->market_buy, reward->market_sell);
-    if (written < 0 || written >= (int)sizeof(context->text)) return -1;
-    return written;
+    memset(env->population_events, 0, sizeof(env->population_events));
+    env->population_steps = 0;
+    env->strategy_generation = strategy_generation;
+    local_fallback(env);
+    unlock_strategy();
 }
 
 static int parse_float_field(const char* object, const char* key, float* value) {
@@ -185,32 +142,36 @@ static int parse_guidance(const char* response, float preferences[9], int* horiz
     return 1;
 }
 
+// Called once per completed local tick. Every environment consumes the
+// shared generation for its own horizon, independent of other tick counters.
 static void apply_strategy_preferences(MMO* env) {
-    if (strategy_expire_tick > 0 && env->tick >= strategy_expire_tick) {
-        memset(strategy_preferences, 0, sizeof(strategy_preferences));
-        strategy_preferences[0] = 1.0f;
-        strategy_expire_tick = 0;
-    action_strategy_valid = 0;
+    if (!action_strategy_valid) {
+        env->strategy_generation = strategy_generation;
+        local_fallback(env);
+    } else if (env->strategy_generation != strategy_generation) {
+        env->strategy_generation = strategy_generation;
+        env->strategy_remaining = strategy_horizon;
+        memcpy(env->hal_preferences, strategy_preferences, sizeof(strategy_preferences));
+        env->action_strategy_valid = 1;
+    } else if (env->strategy_remaining > 0 && --env->strategy_remaining == 0) {
+        local_fallback(env);
     }
-    memcpy(env->hal_preferences, strategy_preferences, sizeof(strategy_preferences));
-    env->action_strategy_valid = action_strategy_valid;
 }
-
 static void record_strategy_failure(MMO* env, const char* message) {
     action_strategy_valid = 0;
-    env->action_strategy_valid = 0;
+    local_fallback(env);
     env->log.strategy_failures += 1.0f;
     fprintf(stderr, "NMMO3 strategy failed: %s\n", message);
 }
 
-static int launch_strategy(MMO* env, int pid) {
+static int launch_strategy(MMO* env) {
     int input_pipe[2];
     int output_pipe[2];
     pid_t child;
-    StrategyContext context;
+    PopulationContext context;
     int context_length;
 
-    context_length = build_strategy_context(env, pid, &context);
+    context_length = build_population_context(population_slots, &context);
     if (context_length < 0) {
         record_strategy_failure(env, "failed to build context");
         return 0;
@@ -281,14 +242,27 @@ static int launch_strategy(MMO* env, int pid) {
     env->strategy_output_fd = output_pipe[0];
     env->strategy_response_bytes = 0;
     strategy_active_env = env;
+    population_consume(population_slots);
     return 1;
 }
 
-int nmmo3_strategy_step(MMO* env, int pid) {
+int nmmo3_strategy_step(MMO* env) {
     int result = 0;
 
+    if (!env->population_slot) return 0;
+    // Only this environment's worker reads its mutable world; publication and
+    // aggregation are under the lock. No cross-thread reads of live MMO state.
+    env->population_steps++;
+    int publish = env->strategy_interval > 0 &&
+                  env->population_steps >= (unsigned long long)env->strategy_interval;
+    PopulationSnapshot snapshot = {0};
+    if (publish) population_snapshot(env, &snapshot);
     lock_strategy();
-    apply_strategy_preferences(env);
+    if (publish) {
+        population_publish(env->population_slot, &snapshot);
+        memset(env->population_events, 0, sizeof(env->population_events));
+        env->population_steps = 0;
+    }
 
     if (env->strategy_pid > 0) {
         ssize_t bytes_read;
@@ -307,6 +281,14 @@ int nmmo3_strategy_step(MMO* env, int pid) {
         int status = 0;
         pid_t waited = waitpid(env->strategy_pid, &status, WNOHANG);
         if (waited == env->strategy_pid) {
+            while (env->strategy_response_bytes < (int)sizeof(env->strategy_response)-1) {
+                ssize_t n = read(env->strategy_output_fd,
+                    env->strategy_response + env->strategy_response_bytes,
+                    sizeof(env->strategy_response)-1-(size_t)env->strategy_response_bytes);
+                if (n > 0) env->strategy_response_bytes += (int)n;
+                else if (n < 0 && errno == EINTR) continue;
+                else break;
+            }
             close(env->strategy_output_fd);
             env->strategy_output_fd = -1;
             env->strategy_pid = -1;
@@ -332,12 +314,11 @@ int nmmo3_strategy_step(MMO* env, int pid) {
             if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && input_tokens >= 0) {
                 float preferences[9];
                 int horizon;
-                if (parse_guidance(env->strategy_response, preferences, &horizon) &&
-                        horizon <= INT_MAX - env->tick) {
+                if (parse_guidance(env->strategy_response, preferences, &horizon)) {
                     memcpy(strategy_preferences, preferences, sizeof(preferences));
-                    strategy_expire_tick = env->tick + horizon;
+                    strategy_horizon = horizon;
+                    ++strategy_generation;
                     action_strategy_valid = 1;
-                    apply_strategy_preferences(env);
                     env->log.strategy_updates += 1.0f;
                     fprintf(stderr, "NMMO3 strategy preferences updated for %d ticks\n",
                         horizon);
@@ -361,19 +342,21 @@ int nmmo3_strategy_step(MMO* env, int pid) {
             strategy_active_env = NULL;
             record_strategy_failure(env, "could not collect strategy process");
         }
+        apply_strategy_preferences(env);
         unlock_strategy();
         return result;
     }
 
-    if (strategy_active_env == NULL && env->strategy_interval > 0 &&
-            env->tick % env->strategy_interval == 0) {
-        (void)launch_strategy(env, pid);
+    if (strategy_active_env == NULL && population_ready(population_slots)) {
+        if (!launch_strategy(env)) population_consume(population_slots);
     }
+    apply_strategy_preferences(env);
     unlock_strategy();
     return result;
 }
 
 void nmmo3_strategy_close(MMO* env) {
+    if (!env->population_slot) return;
     lock_strategy();
     if (env->strategy_pid > 0) {
         kill(env->strategy_pid, SIGTERM);
@@ -382,6 +365,15 @@ void nmmo3_strategy_close(MMO* env) {
         env->strategy_pid = -1;
         env->strategy_output_fd = -1;
     }
-    if (strategy_active_env == env) strategy_active_env = NULL;
+    if (strategy_active_env == env) { strategy_active_env = NULL; action_strategy_valid = 0; }
+    PopulationSlot** link = &population_slots;
+    while (*link && *link != env->population_slot) link = &(*link)->next;
+    if (*link) { PopulationSlot* old = *link; *link = old->next; free(old); }
+    env->population_slot = NULL;
+    if (!population_slots) {
+        action_strategy_valid = 0;
+        strategy_horizon = 0;
+        strategy_generation = 0;
+    }
     unlock_strategy();
 }

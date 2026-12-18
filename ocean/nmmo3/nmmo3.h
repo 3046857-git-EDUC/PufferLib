@@ -784,6 +784,11 @@ struct MMO {
     float hal_shaping_cap;
     float hal_preferences[9];
     float* hal_float_rewards; // num_agents x 10, optional full-precision side buffer
+    struct PopulationSlot* population_slot;
+    double population_events[9];
+    unsigned long long population_steps;
+    unsigned long long strategy_generation;
+    int strategy_remaining;
     int strategy_enabled;
     int strategy_interval;
     int strategy_pid;
@@ -795,7 +800,13 @@ struct MMO {
 };
 
 void nmmo3_strategy_init(MMO* env);
-int nmmo3_strategy_step(MMO* env, int pid);
+int nmmo3_strategy_step(MMO* env);
+void nmmo3_strategy_reset(MMO* env);
+
+// Record fresh events, not stale reward_struct entries on dead/respawning agents.
+static inline void population_event(MMO* env, int channel, float value) {
+    if (env->strategy_enabled) env->population_events[channel] += value;
+}
 void nmmo3_strategy_close(MMO* env);
 
 Entity* get_entity(MMO* env, int pid) {
@@ -1265,6 +1276,7 @@ void pickup_item(MMO* env, int pid) {
     if (player->prof_lvl < env->levels && player->prof_lvl < tier_level(ground_tier)) {
         player->prof_lvl += 1;
         reward->prof_lvl = env->reward_prof_level;
+        population_event(env, 3, env->reward_prof_level);
         ret->prof_lvl += env->reward_prof_level;
     }
 
@@ -1325,6 +1337,7 @@ void move(MMO* env, int pid, int direction, bool run) {
     if (entity->type == ENTITY_PLAYER) {
         if (env->counts[map_offset(env, rr, cc)] == 0) {
             env->reward_struct[pid].pioneer = 1.0;
+            population_event(env, 1, 1.0);
         }
         if (env->counts[map_offset(env, rr, cc)] < 255) {
             env->counts[map_offset(env, rr, cc)] += 1;
@@ -1505,6 +1518,7 @@ void attack(MMO* env, int pid, int target_id) {
         reward->death = env->reward_death;
         ret->death += env->reward_death;
         env->reward_struct[target_id].death = -1;
+        population_event(env, 0, -1);
         add_player_log(env, target_id);
     } else {
         // Add to respawn buffer
@@ -1523,6 +1537,7 @@ void attack(MMO* env, int pid, int target_id) {
         if (defender_lvl >= attacker_lvl && attacker_lvl < env->levels) {
             attacker->comb_lvl += 1;
             reward->comb_lvl = env->reward_combat_level;
+            population_event(env, 2, env->reward_combat_level);
             ret->comb_lvl += env->reward_combat_level;
         }
         if (defender->type == ENTITY_ENEMY) {
@@ -1615,13 +1630,16 @@ void use_item(MMO* env, int pid, int inventory_idx) {
         player->equipment_defense -= defense;
         if (item_type == I_TOOL) {
             reward->item_tool_lvl = -item_reward;
+            population_event(env, 6, -item_reward);
         } else {
             if (attack > 0) {
                 reward->item_atk_lvl = -item_reward;
+                population_event(env, 4, -item_reward);
                 ret->item_atk_lvl -= item_reward;
             }
             if (defense > 0) {
                 reward->item_def_lvl = -item_reward;
+                population_event(env, 5, -item_reward);
                 ret->item_def_lvl -= item_reward;
             }
         }
@@ -1644,13 +1662,16 @@ void use_item(MMO* env, int pid, int inventory_idx) {
     player->equipment_defense += defense;
     if (item_type == I_TOOL) {
         reward->item_tool_lvl = item_reward;
+        population_event(env, 6, item_reward);
     } else {
         if (attack > 0) {
             reward->item_atk_lvl = item_reward;
+            population_event(env, 4, item_reward);
             ret->item_atk_lvl += item_reward;
         }
         if (defense > 0) {
             reward->item_def_lvl = item_reward;
+            population_event(env, 5, item_reward);
             ret->item_def_lvl += item_reward;
         }
     }
@@ -1731,6 +1752,7 @@ void enemy_ai(MMO* env, int pid) {
 #include "action_guidance.h"
 
 void c_reset(MMO* env) {
+    if (env->strategy_enabled) nmmo3_strategy_reset(env);
     env->tick = 0;
 
     env->market_sells = 0;
@@ -1947,9 +1969,6 @@ void c_step(MMO* env) {
     }
     env->tick += 1;
     int tick = env->tick;
-    if (env->strategy_enabled) {
-        (void)nmmo3_strategy_step(env, 0);
-    }
     env->log.llm_cumulative_input_tokens =
         (float)env->llm_cumulative_input_tokens;
     env->log.llm_cumulative_output_tokens =
@@ -2155,6 +2174,7 @@ void c_step(MMO* env) {
             market->stock -= 1;
             env->market_buys += 1;
             reward->market_buy = env->reward_market;
+            population_event(env, 7, env->reward_market);
             Reward* ret = &env->returns[pid];
             ret->market_buy += env->reward_market;
             // env->rewards[buyer_id].gold += price;
@@ -2217,6 +2237,7 @@ void c_step(MMO* env) {
             env->trade_success_totals.trade_sell_successes_cumulative += 1;
             env->market_sells += 1;
             reward->market_sell = env->reward_market;
+            population_event(env, 8, env->reward_market);
             Reward* ret = &env->returns[pid];
             ret->market_sell += env->reward_market;
         } else if (action == ATN_ATTACK) {
@@ -2249,7 +2270,6 @@ void c_step(MMO* env) {
         env->log.prof_lvl = prof_lvl / env->num_agents * env->log.n;
     }
     compute_all_obs(env);
-    nmmo3_compute_action_bias(env);
     for (int pid = 0; pid < env->num_agents; pid++) {
         Reward* reward = &env->reward_struct[pid];
         // Baseline sum is byte-for-byte equivalent to the original expression.
@@ -2286,6 +2306,8 @@ void c_step(MMO* env) {
         }
 
     }
+    if (env->strategy_enabled) (void)nmmo3_strategy_step(env);
+    nmmo3_compute_action_bias(env);
 }
 
 #define FRAME_RATE 60
